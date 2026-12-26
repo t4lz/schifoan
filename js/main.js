@@ -1,560 +1,581 @@
+// The page: state, URL, events and rendering.
+
+import { around, capitalize, dayMonth, dayName, initLang, lang, langChosen, num, reportTime, setLang, t, translateDom, weekdayShort } from './i18n.js';
+import { CHART_HOURS, DEFAULT_CRITERIA, FORECAST_DAYS, VERDICTS, judge } from './score.js';
+import { HttpError, WEATHER_MAX_AGE, addDays, alpineNow, distanceKm, loadReports, loadResorts, loadWeather, nameOfPlace, reportFor, retryReports, searchPlaces } from './data.js';
+
+const MUNICH = { lat: 48.137, lon: 11.575, names: { de: 'München', en: 'Munich', fr: 'Munich', it: 'Monaco di Baviera' } };
+const DEFAULT_RADIUS = 100;
+// Each resort costs two Open-Meteo calls of the visitor's 600 per minute.
+const MAX_RESORTS = 120;
+const SKY_ICONS = { sun: '☀️', partly: '🌤️', cloud: '☁️', fog: '🌫️', snow: '🌨️', rain: '🌧️' };
+// URL parameter (= input id) -> criteria key.
+const CRITERIA_FIELDS = {
+  'min-temp': 'minTemp', 'max-temp': 'maxTemp', 'max-wind': 'maxWind',
+  'min-snow-top': 'minSnowTop', 'min-snow-bottom': 'minSnowBottom', 'min-fresh-snow': 'minFresh',
+};
+// Column -> first sort direction and the value to sort by. Failing resorts always sink in the rating order.
+const SORTS = {
+  score: [-1, (row) => row.score - 1000 * row.fails.length],
+  name: [1, (row) => row.resort.name],
+  distance: [1, (row) => row.resort.distance],
+  sky: [-1, (row) => row.day.sunHours],
+  temp: [-1, (row) => row.day.tMax],
+  wind: [1, (row) => row.day.gust],
+  snow: [-1, (row) => row.depthTop],
+  fresh: [-1, (row) => row.day.fresh],
+};
+
+const $ = (id) => document.getElementById(id);
+const escapeHtml = (text) => String(text).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const today = alpineNow().date;
+const tomorrow = addDays(today, 1);
+const lastDay = addDays(today, FORECAST_DAYS - 1);
+
+const state = {
+  date: tomorrow,
+  origin: { ...MUNICH, isDefault: true },
+  radius: DEFAULT_RADIUS,
+  criteria: { ...DEFAULT_CRITERIA },
+  sort: { key: 'score', dir: -1 },
+  resorts: [],        // the whole dataset
+  inRange: [],        // resorts being rated, each with its distance
+  totalInRange: 0,
+  weather: new Map(), // resort id -> summary
+  reports: {},
+  rows: [],           // rated resorts of the selected day, in display order
+  open: new Set(),    // ids of expanded resorts
+  busy: true,
+  loadedAt: 0,        // when the weather on screen arrived
+  notice: null,       // { key, params, retry } of the error to show
+  cityToFind: null,   // place name from the address that has not been resolved to a position
+};
 /**
- * Main entry: form handling, API calls, result display, resort list, and title update.
- * Depends: CONFIG, RESORTS, SEASON (config + data), api.js, decision.js.
+ * Name of the starting point. A position without a name shows as its coordinates, unless the visitor's device
+ * reported it during this visit: that one is null here and reads as "my location".
  */
+function originCity() {
+  const { isDefault, name, located, lat, lon } = state.origin;
+  return isDefault ? MUNICH.names[lang] : name ?? (located ? null : `${num(lat, 2)}, ${num(lon, 2)}`);
+}
+const originName = () => originCity() ?? t('myLocation');
+const dayIndex = (date) => Math.round((Date.parse(date) - Date.parse(today)) / 864e5);
 
-/* global CONFIG, RESORTS, SEASON, I18N, geocodeCity, findResortsInRange, getResortWeatherBatch, isInSeason, decide, outcomeRank, OUTCOMES */
+// ---- URL ----
 
-(function () {
-  'use strict';
-
-  const form = document.getElementById('ski-form');
-  const resultEl = document.getElementById('result');
-  const resultTextEl = document.getElementById('result-text');
-  const resultReasonEl = document.getElementById('result-reason');
-  const resortListSection = document.getElementById('resort-list-section');
-  const resortTableBody = document.getElementById('resort-table-body');
-  const resortTable = document.getElementById('resort-table');
-  const loadingEl = document.getElementById('loading');
-  const errorEl = document.getElementById('error');
-  const titleEl = document.querySelector('title');
-  const pageTitleEl = document.getElementById('page-title');
-
-  /** Per-resort row data for the table. */
-  let resortRows = [];
-  /** Current sort: { key: string, dir: 1 | -1 } */
-  let sortState = { key: 'outcome', dir: -1 };
-  /** Criteria and city from last run (for cell coloring and links). */
-  let lastCriteria = null;
-  let lastCity = '';
-  /** Last result shown (so we can re-display in new language on language change). */
-  let lastOutcome = null;
-  let lastReasonObj = null;
-
-  /** Get tomorrow in local date as YYYY-MM-DD. */
-  function getTomorrowISO() {
-    const d = new Date();
-    d.setDate(d.getDate() + 1);
-    return d.toISOString().slice(0, 10);
+function readUrl() {
+  const params = new URLSearchParams(location.search);
+  const date = params.get('date');
+  // The round trip through addDays rejects dates like 2026-12-32.
+  state.date = /^\d{4}-\d\d-\d\d$/.test(date) && addDays(date, 0) === date && date >= today && date <= lastDay ? date : tomorrow;
+  const radius = Number(params.get('max-distance'));
+  state.radius = radius >= 1 ? Math.min(radius, 400) : DEFAULT_RADIUS;
+  state.criteria = { ...DEFAULT_CRITERIA };
+  for (const [param, key] of Object.entries(CRITERIA_FIELDS)) {
+    if (params.get(param) !== null && Number.isFinite(Number(params.get(param)))) state.criteria[key] = Number(params.get(param));
   }
+  state.criteria.requireFresh = ['1', 'true'].includes(params.get('require-fresh-snow'));
+  const city = params.get('city')?.trim();
+  const [lat, lon] = (params.get('at') ?? '').split(',').map(Number);
+  const hasCoordinates = params.has('at') && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
+  // A position that the device reported during this visit stays "my location" when the address is read again.
+  const located = Boolean(state.origin.located) && state.origin.lat === lat && state.origin.lon === lon;
+  state.origin = hasCoordinates ? { name: city || null, lat, lon, located } : { ...MUNICH, isDefault: true };
+  // Links from the old site carry only a city name; the caller looks it up.
+  const isMunich = Object.values(MUNICH.names).some((name) => name.toLowerCase() === city?.toLowerCase());
+  state.cityToFind = !hasCoordinates && city && !isMunich ? city : null;
+  return state.cityToFind;
+}
 
-  var DAY_KEYS = ['daySun', 'dayMon', 'dayTue', 'dayWed', 'dayThu', 'dayFri', 'daySat'];
-
-  /** Format date for title: e.g. "Samstag, 01.02.2025" (localized). */
-  function formatDateForTitle(isoDate) {
-    var d = new Date(isoDate + 'T12:00:00');
-    var dayName = I18N.t(DAY_KEYS[d.getDay()]);
-    var day = String(d.getDate()).padStart(2, '0');
-    var month = String(d.getMonth() + 1).padStart(2, '0');
-    var year = d.getFullYear();
-    return dayName + ', ' + day + '.' + month + '.' + year;
+/** Keep the address shareable: only what differs from the defaults goes into it. */
+function writeUrl() {
+  const params = new URLSearchParams();
+  if (state.date !== tomorrow) params.set('date', state.date);
+  if (!state.origin.isDefault) {
+    if (state.origin.name) params.set('city', state.origin.name);
+    params.set('at', `${state.origin.lat},${state.origin.lon}`);
+  } else if (state.cityToFind) {
+    params.set('city', state.cityToFind);
   }
-
-  /** Update document title and visible h1 based on selected date. */
-  function updateTitle(isoDate) {
-    var label = formatDateForTitle(isoDate);
-    var text = I18N.t('titleQuestion', { date: label });
-    if (titleEl) titleEl.textContent = text;
-    if (pageTitleEl) pageTitleEl.textContent = text;
+  if (state.radius !== DEFAULT_RADIUS) params.set('max-distance', state.radius);
+  for (const [param, key] of Object.entries(CRITERIA_FIELDS)) {
+    if (state.criteria[key] !== DEFAULT_CRITERIA[key]) params.set(param, state.criteria[key]);
   }
+  if (state.criteria.requireFresh) params.set('require-fresh-snow', '1');
+  if (langChosen) params.set('lang', lang);
+  const query = params.toString().replaceAll('%2C', ',');
+  history.replaceState(null, '', location.pathname + (query ? `?${query}` : ''));
+}
 
-  /** Param names that map to form fields (id/name). */
-  var URL_PARAM_IDS = [
-    'date', 'city', 'max-distance', 'min-temp', 'max-temp', 'max-wind',
-    'min-snow-top', 'min-snow-bottom', 'require-fresh-snow', 'min-fresh-snow'
-  ];
+function fillForm() {
+  $('lang').value = lang;
+  $('from').value = originName();
+  $('radius').value = state.radius;
+  $('radius-out').textContent = `${num(state.radius)} km`;
+  for (const [param, key] of Object.entries(CRITERIA_FIELDS)) $(param).value = state.criteria[key];
+  $('require-fresh-snow').checked = state.criteria.requireFresh;
+  $('min-fresh-snow').disabled = !state.criteria.requireFresh;
+}
 
-  /** Keys that were in the URL when the page loaded (so we keep them in the URL when updating). */
-  var initialUrlParamKeys = [];
+// ---- Rating ----
 
-  /** Keys for fields the user has set in the UI (so we persist them in the URL). */
-  var userSetParamKeys = [];
+function rate(date) {
+  const index = dayIndex(date);
+  return state.inRange.filter((resort) => state.weather.has(resort.id)).map((resort) => {
+    const summary = state.weather.get(resort.id);
+    const report = reportFor(resort, state.reports);
+    return { resort, report, day: summary.days[index], ...judge(resort, summary, index, date, report, state.criteria) };
+  });
+}
 
-  /** True while applying URL params to form (so we don't mark those as user-set). */
-  var applyingUrlParams = false;
+const bestVerdict = (rows) => VERDICTS.find((verdict) => rows.some((row) => row.verdict === verdict)) ?? '';
 
-  /** Read URL search params into an object (only keys that are present). */
-  function getParamsFromUrl() {
-    var p = new URLSearchParams(window.location.search);
-    var out = {};
-    for (var i = 0; i < URL_PARAM_IDS.length; i++) {
-      var key = URL_PARAM_IDS[i];
-      var v = p.get(key);
-      if (v != null && v !== '') out[key] = v;
-    }
-    return out;
-  }
+function sortRows(rows) {
+  const { key, dir } = state.sort;
+  const value = SORTS[key][1];
+  return rows.sort((a, b) => {
+    const [x, y] = [value(a), value(b)];
+    return dir * (typeof x === 'string' ? x.localeCompare(y, lang) : x - y) || a.resort.distance - b.resort.distance;
+  });
+}
 
-  /** Apply URL params to form (missing params leave defaults). */
-  function applyParamsToForm(params) {
-    applyingUrlParams = true;
-    try {
-      for (var key in params) {
-        var el = document.getElementById(key);
-        if (!el) continue;
-        if (el.type === 'checkbox') {
-          el.checked = (params[key] === '1' || params[key] === 'true');
-        } else {
-          el.value = params[key];
-        }
-      }
-      var freshCheck = document.getElementById('require-fresh-snow');
-      var minFresh = document.getElementById('min-fresh-snow');
-      if (freshCheck && minFresh) minFresh.disabled = !freshCheck.checked;
-    } finally {
-      applyingUrlParams = false;
-    }
-  }
+// ---- Rendering ----
 
-  /** Current form state as object for URL (all settable vars). */
-  function getFormStateForUrl() {
-    var cityEl = document.getElementById('city');
-    var freshCheck = document.getElementById('require-fresh-snow');
-    return {
-      'date': getSelectedDate(),
-      'city': (cityEl && cityEl.value.trim()) ? cityEl.value.trim() : CONFIG.DEFAULT_CITY,
-      'max-distance': (document.getElementById('max-distance') || {}).value || CONFIG.DEFAULT_MAX_DISTANCE_KM,
-      'min-temp': (document.getElementById('min-temp') || {}).value || CONFIG.DEFAULT_MIN_TEMP,
-      'max-temp': (document.getElementById('max-temp') || {}).value || CONFIG.DEFAULT_MAX_TEMP,
-      'max-wind': (document.getElementById('max-wind') || {}).value || CONFIG.DEFAULT_MAX_WIND_KMH,
-      'min-snow-top': (document.getElementById('min-snow-top') || {}).value || CONFIG.DEFAULT_MIN_SNOW_TOP_CM,
-      'min-snow-bottom': (document.getElementById('min-snow-bottom') || {}).value || CONFIG.DEFAULT_MIN_SNOW_BOTTOM_CM,
-      'require-fresh-snow': (freshCheck && freshCheck.checked) ? '1' : '0',
-      'min-fresh-snow': (document.getElementById('min-fresh-snow') || {}).value || CONFIG.DEFAULT_MIN_FRESH_SNOW_CM
-    };
-  }
+/** No verdict to show: still loading, or the resorts or the weather of some of them could not be loaded. */
+const unanswered = () => state.busy || !state.resorts.length || state.rows.length < state.inRange.length;
 
-  /** Mark a param as user-set (so it gets saved in the URL). Called from change handlers. */
-  function markParamAsUserSet(key) {
-    if (applyingUrlParams) return;
-    if (userSetParamKeys.indexOf(key) < 0) userSetParamKeys.push(key);
-  }
+// What the alert box shows. It is rewritten only for another notice or language, because every rewrite is announced.
+const shown = { notice: null, lang: null };
 
-  /** Update browser URL: only include params that were in the initial URL or that the user set in the UI; always include lang. */
-  function updateUrlFromForm() {
-    var state = getFormStateForUrl();
-    var p = new URLSearchParams();
-    for (var i = 0; i < URL_PARAM_IDS.length; i++) {
-      var k = URL_PARAM_IDS[i];
-      var inInitial = initialUrlParamKeys.indexOf(k) >= 0;
-      var userSet = userSetParamKeys.indexOf(k) >= 0;
-      if (inInitial || userSet) p.set(k, String(state[k]));
-    }
-    p.set('lang', I18N.getLang());
-    var search = p.toString();
-    var url = window.location.pathname + '?' + search;
-    history.replaceState(null, '', url);
-  }
+function render() {
+  // The day strip, the column headers and the list are rebuilt below; keyboard focus has to survive that.
+  const focused = document.activeElement;
+  const { date, sort } = focused?.dataset ?? {};
+  const row = focused?.matches?.('.resort summary') && focused.parentElement.dataset.id;
+  state.rows = sortRows(rate(state.date));
+  document.body.classList.toggle('busy', state.busy);
+  renderHero();
+  renderDays();
+  renderList();
+  const again = date ? `[data-date="${date}"]` : sort ? `#cols [data-sort="${sort}"]` : row ? `details[data-id="${row}"] > summary` : null;
+  if (again) document.querySelector(again)?.focus({ preventScroll: true });
+  const { notice } = state;
+  if (notice === shown.notice && lang === shown.lang) return;
+  Object.assign(shown, { notice, lang });
+  $('notice').hidden = !notice;
+  $('notice').innerHTML = !notice ? '' : escapeHtml(t(notice.key, notice.params)) +
+    (notice.retry ? ` <button type="button" class="text-button" data-action="retry">${t('retry')}</button>` : '');
+}
 
-  /** Set form defaults (date = tomorrow, city = Munich, CONFIG defaults). */
-  function setDefaults() {
-    const dateInput = document.getElementById('date');
-    if (dateInput) dateInput.value = getTomorrowISO();
-    const cityInput = document.getElementById('city');
-    if (cityInput) cityInput.value = CONFIG.DEFAULT_CITY;
-    const maxDist = document.getElementById('max-distance');
-    if (maxDist) maxDist.value = CONFIG.DEFAULT_MAX_DISTANCE_KM;
-    const minTemp = document.getElementById('min-temp');
-    if (minTemp) minTemp.value = CONFIG.DEFAULT_MIN_TEMP;
-    const maxTemp = document.getElementById('max-temp');
-    if (maxTemp) maxTemp.value = CONFIG.DEFAULT_MAX_TEMP;
-    const maxWind = document.getElementById('max-wind');
-    if (maxWind) maxWind.value = CONFIG.DEFAULT_MAX_WIND_KMH;
-    const minSnowTop = document.getElementById('min-snow-top');
-    if (minSnowTop) minSnowTop.value = CONFIG.DEFAULT_MIN_SNOW_TOP_CM;
-    const minSnowBottom = document.getElementById('min-snow-bottom');
-    if (minSnowBottom) minSnowBottom.value = CONFIG.DEFAULT_MIN_SNOW_BOTTOM_CM;
-    const freshCheck = document.getElementById('require-fresh-snow');
-    if (freshCheck) freshCheck.checked = false;
-    const minFresh = document.getElementById('min-fresh-snow');
-    if (minFresh) {
-      minFresh.value = CONFIG.DEFAULT_MIN_FRESH_SNOW_CM;
-      minFresh.disabled = true;
-    }
-    updateTitle(getTomorrowISO());
-  }
-
-  /** Read criteria from form. */
-  function getCriteria() {
-    const getNum = (id, def) => {
-      const el = document.getElementById(id);
-      const v = el ? parseFloat(el.value) : def;
-      return Number.isFinite(v) ? v : def;
-    };
-    const requireFresh = document.getElementById('require-fresh-snow');
-    const freshChecked = requireFresh ? requireFresh.checked : false;
-    return {
-      maxDistanceKm: getNum('max-distance', CONFIG.DEFAULT_MAX_DISTANCE_KM),
-      minTemp: getNum('min-temp', CONFIG.DEFAULT_MIN_TEMP),
-      maxTemp: getNum('max-temp', CONFIG.DEFAULT_MAX_TEMP),
-      maxWindKmh: getNum('max-wind', CONFIG.DEFAULT_MAX_WIND_KMH),
-      minSnowTopCm: getNum('min-snow-top', CONFIG.DEFAULT_MIN_SNOW_TOP_CM),
-      minSnowBottomCm: getNum('min-snow-bottom', CONFIG.DEFAULT_MIN_SNOW_BOTTOM_CM),
-      requireFreshSnow: freshChecked,
-      minFreshSnowCm: freshChecked ? getNum('min-fresh-snow', CONFIG.DEFAULT_MIN_FRESH_SNOW_CM) : 0,
-    };
-  }
-
-  /** Get selected date (YYYY-MM-DD). */
-  function getSelectedDate() {
-    const el = document.getElementById('date');
-    return el && el.value ? el.value : getTomorrowISO();
-  }
-
-  function showLoading(show) {
-    if (loadingEl) loadingEl.hidden = !show;
-    if (errorEl) errorEl.hidden = true;
-    if (resultEl) resultEl.hidden = true;
-    if (resortListSection) resortListSection.hidden = true;
-  }
-
-  function showError(message, opts) {
-    if (loadingEl) loadingEl.hidden = true;
-    if (errorEl) {
-      errorEl.textContent = message;
-      errorEl.classList.toggle('error--rate-limit', !!(opts && opts.rateLimit));
-      errorEl.hidden = false;
-    }
-    if (resultEl) resultEl.hidden = true;
-    if (resortListSection) resortListSection.hidden = true;
-  }
-
-  function showResult(outcome, reason) {
-    lastOutcome = outcome;
-    lastReasonObj = reason;
-    if (loadingEl) loadingEl.hidden = true;
-    if (errorEl) errorEl.hidden = true;
-    if (resultEl) {
-      resultEl.hidden = false;
-      if (resultTextEl) resultTextEl.textContent = I18N.t(I18N.outcomeDisplayKey(outcome));
-      var reasonText = '';
-      if (reason) {
-        if (typeof reason === 'object' && reason.reasonKey) {
-          reasonText = I18N.t(reason.reasonKey, reason.reasonParams || {});
-        } else {
-          reasonText = typeof reason === 'string' ? I18N.t(reason) : '';
-        }
-      }
-      if (resultReasonEl) resultReasonEl.textContent = reasonText;
-      resultEl.className = 'result result--' + outcome.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'result';
-    }
-  }
-
-  /** Pick best outcome from list (Ja! > Joa > geht > nicht so wirklich > Nein.). */
-  function bestOutcome(outcomes) {
-    for (let i = 0; i < OUTCOMES.length; i++) {
-      if (outcomes.indexOf(OUTCOMES[i]) >= 0) return OUTCOMES[i];
-    }
-    return 'Nein.';
-  }
-
-  /**
-   * Get cell status for coloring: 'good' (meets criterion), 'bad' (disqualifying), 'neutral'.
-   * @param {string} key - Column key
-   * @param {Object} row - Row data
-   * @returns {string}
-   */
-  function getCellStatus(key, row) {
-    if (!lastCriteria) return 'neutral';
-    const c = lastCriteria;
-    switch (key) {
-      case 'tempMin':
-        return row.tempMin < c.minTemp ? 'bad' : 'good';
-      case 'tempMax':
-        return row.tempMax > c.maxTemp ? 'bad' : 'good';
-      case 'windMax':
-        return row.windMax > c.maxWindKmh ? 'bad' : 'good';
-      case 'snowTopCm':
-        return row.snowTopCm < c.minSnowTopCm ? 'bad' : 'good';
-      case 'snowBottomCm':
-        return row.snowBottomCm < c.minSnowBottomCm ? 'bad' : 'good';
-      case 'freshSnowCm':
-        if (!c.requireFreshSnow) return 'neutral';
-        return row.freshSnowCm < c.minFreshSnowCm ? 'bad' : 'good';
-      case 'outcome':
-      case 'name':
-      case 'distanceKm':
-      default:
-        return 'neutral';
-    }
-  }
-
-  /**
-   * URL for ski forecast for a resort. Bergfex when we have bergfexSlug; otherwise Google search (site:bergfex.com).
-   * @param {Object} row - Row data (name, bergfexSlug for links)
-   * @returns {string}
-   */
-  function getSkiForecastUrl(row) {
-    const name = (row.name || '').trim();
-    const enc = encodeURIComponent;
-    if (row.bergfexSlug) {
-      return 'https://www.bergfex.com/' + encodeURIComponent(row.bergfexSlug) + '/wetter/prognose/';
-    }
-    return 'https://www.google.com/search?q=' + enc('site:bergfex.com ' + name);
-  }
-
-  function getCellLink(key, row) {
-    const lat = row.lat;
-    const lon = row.lon;
-    const name = (row.name || '').trim();
-    const enc = encodeURIComponent;
-    var skiForecastUrl = getSkiForecastUrl(row);
-    switch (key) {
-      case 'outcome':
-        return skiForecastUrl;
-      case 'name':
-        return skiForecastUrl;
-      case 'distanceKm':
-        if (lastCity && lat != null && lon != null) {
-          return 'https://www.google.com/maps/dir/?api=1&origin=' + enc(lastCity) + '&destination=' + lat + ',' + lon;
-        }
-        return 'https://www.google.com/maps/';
-      case 'tempMin':
-      case 'tempMax':
-      case 'windMax':
-      case 'snowTopCm':
-      case 'snowBottomCm':
-      case 'freshSnowCm':
-        return skiForecastUrl;
-      default:
-        return '#';
-    }
-  }
-
-  /** Sort resort rows by current sortState and render table body. */
-  function sortAndRenderResortTable() {
-    const key = sortState.key;
-    const dir = sortState.dir;
-    const sorted = resortRows.slice().sort((a, b) => {
-      let cmp = 0;
-      if (key === 'outcome') {
-        cmp = outcomeRank(a.outcome) - outcomeRank(b.outcome);
-        if (cmp === 0) cmp = a.distanceKm - b.distanceKm;
-      } else if (key === 'name') {
-        cmp = (a.name || '').localeCompare(b.name || '');
-      } else if (key === 'distanceKm' || key === 'tempMin' || key === 'tempMax' || key === 'windMax' || key === 'snowTopCm' || key === 'snowBottomCm' || key === 'freshSnowCm') {
-        const va = Number(a[key]);
-        const vb = Number(b[key]);
-        cmp = (Number.isFinite(va) ? va : -Infinity) - (Number.isFinite(vb) ? vb : -Infinity);
-      }
-      return dir * (cmp < 0 ? -1 : cmp > 0 ? 1 : 0);
-    });
-    renderResortTableBody(sorted);
-    updateSortIndicators();
-  }
-
-  function renderResortTableBody(rows) {
-    if (!resortTableBody) return;
-    resortTableBody.innerHTML = '';
-    const columns = [
-      { key: 'outcome', format: function (r) { return r.outcome ? I18N.t(I18N.outcomeDisplayKey(r.outcome)) : ''; }, decimals: null },
-      { key: 'name', format: function (r) { return r.name || ''; }, decimals: null },
-      { key: 'distanceKm', format: function (r) { return formatNum(r.distanceKm, 0); }, decimals: 0 },
-      { key: 'tempMin', format: function (r) { return formatNum(r.tempMin, 0); }, decimals: 0 },
-      { key: 'tempMax', format: function (r) { return formatNum(r.tempMax, 0); }, decimals: 0 },
-      { key: 'windMax', format: function (r) { return formatNum(r.windMax, 0); }, decimals: 0 },
-      { key: 'snowTopCm', format: function (r) { return formatNum(r.snowTopCm, 0); }, decimals: 0 },
-      { key: 'snowBottomCm', format: function (r) { return formatNum(r.snowBottomCm, 0); }, decimals: 0 },
-      { key: 'freshSnowCm', format: function (r) { return formatNum(r.freshSnowCm, 1); }, decimals: 1 },
-    ];
-    rows.forEach(function (row) {
-      const tr = document.createElement('tr');
-      tr.className = 'resort-table__row resort-table__row--' + (row.outcome || 'nein').replace(/[^a-z0-9]/gi, '').toLowerCase();
-      let html = '';
-      columns.forEach(function (col) {
-        const status = getCellStatus(col.key, row);
-        const rawText = col.format(row);
-        const text = (col.key === 'outcome' || col.key === 'name') ? escapeHtml(rawText) : rawText;
-        const href = getCellLink(col.key, row);
-        const cellClass = 'resort-table__cell resort-table__cell--' + status +
-          (col.key === 'outcome' ? ' resort-table__cell--outcome' : '') +
-          (col.decimals != null ? ' resort-table__cell--num' : '');
-        const linkTitle = status === 'bad' ? 'Kriterium nicht erfüllt – Quelle prüfen' : 'Quelle / Mehr erfahren';
-        html += '<td class="' + cellClass + '" title="' + (status === 'bad' ? 'Kriterium nicht erfüllt' : '') + '">';
-        html += '<a class="resort-table__link" href="' + escapeHtml(href) + '" target="_blank" rel="noopener noreferrer" title="' + escapeHtml(linkTitle) + '">';
-        html += text;
-        html += '</a></td>';
-      });
-      tr.innerHTML = html;
-      resortTableBody.appendChild(tr);
-    });
-  }
-
-  function formatNum(n, decimals) {
-    if (n == null || !Number.isFinite(n)) return '–';
-    return decimals === 0 ? String(Math.round(n)) : Number(n).toFixed(decimals);
-  }
-
-  function escapeHtml(s) {
-    if (s == null) return '';
-    const div = document.createElement('div');
-    div.textContent = s;
-    return div.innerHTML;
-  }
-
-  function updateSortIndicators() {
-    const headers = resortTable ? resortTable.querySelectorAll('.resort-table__th--sortable') : [];
-    headers.forEach(function (th) {
-      const dataSort = th.getAttribute('data-sort');
-      th.classList.remove('resort-table__th--asc', 'resort-table__th--desc');
-      if (dataSort === sortState.key) {
-        th.classList.add(sortState.dir === 1 ? 'resort-table__th--asc' : 'resort-table__th--desc');
-      }
-    });
-  }
-
-  async function runCheck() {
-    updateUrlFromForm();
-    const date = getSelectedDate();
-    const criteria = getCriteria();
-    const cityInput = document.getElementById('city');
-    const city = (cityInput && cityInput.value.trim()) || CONFIG.DEFAULT_CITY;
-
-    showLoading(true);
-
-    try {
-      updateTitle(date);
-      const cityCoords = await geocodeCity(city);
-      const resorts = await findResortsInRange(cityCoords, criteria.maxDistanceKm);
-
-      if (resorts.length === 0) {
-        showResult('Nein.', { reasonKey: 'reason_no_resort_in_range' });
-        resortRows = [];
-        if (resortListSection) resortListSection.hidden = true;
-        return;
-      }
-
-      const weatherList = await getResortWeatherBatch(resorts, date);
-      const rows = [];
-      for (let i = 0; i < resorts.length; i++) {
-        const resort = resorts[i];
-        const weather = weatherList[i] || {};
-        const ctx = {
-          tempMin: weather.tempMin,
-          tempMax: weather.tempMax,
-          windMax: weather.windMax,
-          snowTopCm: weather.snowTopCm,
-          snowBottomCm: weather.snowBottomCm,
-          freshSnowCm: weather.freshSnowCm,
-          liftsOpen: weather.liftsOpen != null ? weather.liftsOpen : isInSeason(date),
-          resortInRange: true,
-          resortName: resort.name,
-          distanceKm: resort.distanceKm,
-        };
-        const decided = decide(criteria, ctx);
-        rows.push({
-          name: resort.name,
-          lat: resort.lat,
-          lon: resort.lon,
-          bergfexSlug: resort.bergfexSlug,
-          distanceKm: resort.distanceKm,
-          outcome: decided.outcome,
-          reasonKey: decided.reasonKey,
-          reasonParams: decided.reasonParams,
-          tempMin: weather.tempMin,
-          tempMax: weather.tempMax,
-          windMax: weather.windMax,
-          snowTopCm: weather.snowTopCm,
-          snowBottomCm: weather.snowBottomCm,
-          freshSnowCm: weather.freshSnowCm,
-        });
-      }
-
-      lastCriteria = criteria;
-      lastCity = city;
-      resortRows = rows;
-      const overallOutcome = bestOutcome(rows.map(function (r) { return r.outcome; }));
-      const positiveCount = rows.filter(function (r) { return r.outcome !== 'Nein.'; }).length;
-      var reasonObj = { reasonKey: 'reason_no_resorts_match' };
-      if (positiveCount === 1) reasonObj = { reasonKey: 'reason_one_resort_matches' };
-      else if (positiveCount > 1) reasonObj = { reasonKey: 'reason_many_resorts_matches', reasonParams: { count: positiveCount } };
-      showResult(overallOutcome, reasonObj);
-
-      if (resortListSection) {
-        resortListSection.hidden = false;
-        sortState = { key: 'outcome', dir: -1 };
-        sortAndRenderResortTable();
-      }
-    } catch (err) {
-      var msg = err.message || I18N.t('error_generic');
-      var isRateLimit = String(msg).indexOf('429') !== -1 || String(msg).indexOf('Zu viele Anfragen') !== -1;
-      if (isRateLimit) msg = I18N.t('error_rate_limit');
-      showError(msg, { rateLimit: isRateLimit });
-    }
-  }
-
-  /** Attach change listeners so we track which fields the user has set in the UI. */
-  function attachUserSetListeners() {
-    for (var i = 0; i < URL_PARAM_IDS.length; i++) {
-      var key = URL_PARAM_IDS[i];
-      var el = document.getElementById(key);
-      if (!el) continue;
-      el.addEventListener('change', function (k) {
-        return function () { markParamAsUserSet(k); };
-      }(key));
-    }
-  }
-
-  function init() {
-    var langFromUrl = I18N.initFromStorageOrUrl();
-    setDefaults();
-    var urlParams = getParamsFromUrl();
-    if (urlParams.lang) I18N.setLanguage(urlParams.lang);
-    initialUrlParamKeys = Object.keys(urlParams);
-    applyParamsToForm(urlParams);
-    var langSelect = document.getElementById('lang-select');
-    if (langSelect) {
-      langSelect.value = I18N.getLang();
-      langSelect.addEventListener('change', function () {
-        var lang = langSelect.value;
-        I18N.setLanguage(lang);
-        var p = new URLSearchParams(window.location.search);
-        p.set('lang', lang);
-        history.replaceState(null, '', window.location.pathname + '?' + p.toString());
-      });
-    }
-    window.addEventListener('languagechange', function () {
-      updateTitle(getSelectedDate());
-      if (lastOutcome != null) showResult(lastOutcome, lastReasonObj);
-      if (resortListSection && !resortListSection.hidden) sortAndRenderResortTable();
-    });
-    updateTitle(getSelectedDate());
-    attachUserSetListeners();
-    if (form) form.addEventListener('submit', function (e) { e.preventDefault(); runCheck(); });
-    const dateInput = document.getElementById('date');
-    if (dateInput) dateInput.addEventListener('change', function () { updateTitle(getSelectedDate()); });
-    const freshCheck = document.getElementById('require-fresh-snow');
-    const minFresh = document.getElementById('min-fresh-snow');
-    if (freshCheck && minFresh) {
-      freshCheck.addEventListener('change', function () { minFresh.disabled = !freshCheck.checked; });
-    }
-    if (resortTable) {
-      resortTable.addEventListener('click', function (e) {
-        const th = e.target.closest('.resort-table__th--sortable');
-        if (!th) return;
-        const key = th.getAttribute('data-sort');
-        if (!key) return;
-        if (sortState.key === key) {
-          sortState.dir = -sortState.dir;
-        } else {
-          sortState.key = key;
-          sortState.dir = (key === 'outcome' || key === 'distanceKm') ? -1 : 1;
-        }
-        sortAndRenderResortTable();
-      });
-    }
-    window.addEventListener('popstate', function () {
-      var params = getParamsFromUrl();
-      initialUrlParamKeys = Object.keys(params);
-      applyParamsToForm(params);
-      updateTitle(getSelectedDate());
-    });
-    runCheck();
-  }
-
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
+function renderHero() {
+  const { rows } = state;
+  // The hero is a live region: text that stays the same is left alone, so it is not announced again.
+  const show = (id, text) => { if ($(id).textContent !== text) $(id).textContent = text; };
+  const question = capitalize(t('question', { day: dayName(state.date, dayIndex(state.date)) }));
+  show('question', question);
+  document.title = `${question} · schifoan`;
+  const waiting = unanswered();
+  const passing = rows.filter((row) => row.verdict !== 'nein').sort((a, b) => b.score - a.score || a.resort.distance - b.resort.distance);
+  const verdict = waiting ? '' : passing[0]?.verdict ?? 'nein';
+  document.body.dataset.verdict = verdict;
+  show('verdict', waiting ? '…' : t(`verdict.${verdict}`));
+  const params = { n: passing.length, total: rows.length, km: num(state.radius), around: around(originCity()), best: passing[0]?.resort.name };
+  if (waiting) {
+    show('reason', state.busy && state.inRange.length ? t('loading') : '');
+  } else if (!rows.length) {
+    show('reason', t('heroEmpty', params));
+  } else if (!passing.length) {
+    const counts = {};
+    for (const { key } of rows.flatMap((row) => row.fails)) counts[key] = (counts[key] ?? 0) + 1;
+    const [commonest] = Object.keys(counts).sort((a, b) => counts[b] - counts[a]);
+    show('reason', t(rows.length === 1 ? 'heroOnlyNot' : 'heroNone', { ...params, reason: t(`why.${commonest}`) }));
   } else {
-    init();
+    show('reason', t(rows.length === 1 ? 'heroOnly' : passing.length === 1 ? 'heroOne' : 'heroSome', params));
   }
-})();
+}
+
+function renderDays() {
+  const waiting = unanswered();
+  $('days').innerHTML = Array.from({ length: FORECAST_DAYS }, (_, i) => {
+    const date = addDays(today, i);
+    const verdict = waiting ? '' : bestVerdict(rate(date)) || 'nein';
+    return `<button type="button" class="day" data-date="${date}" data-verdict="${verdict}" aria-pressed="${date === state.date}">
+      <span class="day__name">${weekdayShort(date)}</span>
+      <span class="day__date">${dayMonth(date)}</span>
+      <span class="day__verdict">${verdict ? t(`verdict.${verdict}`) : '…'}</span>
+    </button>`;
+  }).join('');
+}
+
+function renderList() {
+  const { key, dir } = state.sort;
+  $('sort').innerHTML = Object.keys(SORTS).map((k) => `<option value="${k}"${k === key ? ' selected' : ''}>${t(`col.${k}`)}</option>`).join('');
+  $('cols').innerHTML = Object.keys(SORTS).map((k) =>
+    `<button type="button" data-sort="${k}"${k === key ? ` aria-pressed="true" data-dir="${dir}"` : ''}>${t(`col.${k}`)}</button>`).join('');
+  $('capped').hidden = state.totalInRange <= state.inRange.length;
+  $('capped').textContent = t('capped', { total: state.totalInRange, n: state.inRange.length });
+  $('resorts').innerHTML = state.rows.map(rowHtml).join('');
+  document.querySelector('.list').hidden = !state.rows.length;
+}
+
+// "|| 0" turns the −0 that rounding −0.4 gives into 0.
+const degrees = (value) => num(Math.round(value) || 0);
+const depth = (cm, reported) => `${reported ? '' : '~'}${num(cm)}`;
+
+function rowHtml(row) {
+  const { resort, report, day } = row;
+  const failed = new Set(row.fails.map((fail) => fail.key));
+  // A stat is red when it breaks one of the visitor's criteria, otherwise green or orange as judge() rates it.
+  // The colour's meaning is also there as text, for screen readers and as a tooltip.
+  const stat = (column, html, ...failKeys) => {
+    const tone = failKeys.some((k) => failed.has(k)) ? 'bad' : row.tones[column];
+    const meaning = tone ? ` title="${t(`tone.${tone}`)}"` : '';
+    return `<span class="stat${tone ? ` stat--${tone}` : ''}" data-label="${t(`col.${column}`)}"${meaning}>${html}${tone ? `<span class="sr-only"> (${t(`tone.${tone}`)})</span>` : ''}</span>`;
+  };
+  const liftCount = report?.status === 'open' && report.total ? `${report.open}/${report.total} 🚡` : '';
+  const fewLifts = liftCount && report.open / report.total < 0.5;
+  const lifts = failed.has('lifts') ? t('liftsClosed') : fewLifts ? `<span class="few" title="${t('tone.warn')}">${liftCount}<span class="sr-only"> (${t('tone.warn')})</span></span>` : liftCount;
+  const isOpen = state.open.has(resort.id);
+  return `<li class="resort" data-verdict="${row.verdict}">
+    <details data-id="${resort.id}"${isOpen ? ' open' : ''}>
+      <summary>
+        <span class="badge">${t(`verdict.${row.verdict}`)}</span>
+        <span class="resort__name">${escapeHtml(resort.name)} <small>${[resort.country, lifts].filter(Boolean).join(' · ')}</small></span>
+        ${stat('distance', `${num(resort.distance)} <i>km</i>`)}
+        ${stat('sky', `<span title="${t(`sky.${day.sky}`)}">${SKY_ICONS[day.sky]}</span> ${num(day.sunHours)} <i>h</i>`)}
+        ${stat('temp', `${degrees(day.tMin)} … ${degrees(day.tMax)} <i>°C</i>`, 'tempMin', 'tempMax')}
+        ${stat('wind', `${num(day.gust)} <i>km/h</i>`, 'wind')}
+        ${stat('snow', `${depth(row.depthTop, row.topReported)} / ${depth(row.depthBase, row.baseReported)} <i>cm</i>`, 'snowTop', 'snowBottom')}
+        ${stat('fresh', `${num(day.fresh)} <i>cm</i>`, 'fresh')}
+      </summary>
+      ${isOpen ? detailsHtml(row) : ''}
+    </details>
+  </li>`;
+}
+
+function detailsHtml(row) {
+  const { resort, report, day } = row;
+  const fails = row.fails.map(({ key, v }) => `<li>${t(`fail.${key}`, { v: v === undefined ? '' : num(v, Number.isInteger(v) ? 0 : 1) })}</li>`).join('');
+  const parts = Object.entries(row.parts).map(([key, [points, max]]) => `
+    <dt>${t(`part.${key}`)}</dt>
+    <dd><span class="bar" style="--share:${points / max}"${max < 0 ? ' data-penalty' : ''}></span> ${num(Math.round(points))}${max > 0 ? ` / ${max}` : ''}</dd>`).join('');
+  const caps = row.caps.map(({ key, verdict }) =>
+    `<p class="hint">${t(`cap.${key}`, { verdict: t(`verdict.${verdict}`), open: report?.open, total: report?.total })}</p>`).join('');
+  const hours = day.hours.map(([sky, temp, gust], i) => `
+    <li><small>${CHART_HOURS.from + i}</small><span title="${t(`sky.${sky}`)}">${SKY_ICONS[sky]}</span><b>${degrees(temp)}°</b><small>${gust}</small></li>`).join('');
+
+  const asOf = report?.time ? ` (${t('asOf', { time: reportTime(report.time) })})` : '';
+  const liftLine = row.lastClosed ? t('lastClosed') + asOf
+    : report?.status === 'closed' ? t('liftsClosed') + asOf
+    : report?.status === 'open' ? (report.total ? t('liftsOpen', report) : t('liftsRunning')) + asOf
+    : t('liftsUnknown');
+  // A reported depth that the forecast has since changed is no longer what the resort reported.
+  const source = (reported, depth, reportedDepth) => t(!reported ? 'estimated' : depth === reportedDepth ? 'reported' : 'reportedForecast');
+  const facts = [
+    liftLine,
+    `${t('snowDepth')}: ${t('mountain')} ${num(row.depthTop)} cm (${source(row.topReported, row.depthTop, report?.mountain)}), ` +
+      `${t('valley')} ${num(row.depthBase)} cm (${source(row.baseReported, row.depthBase, report?.valley)})`,
+    `${t('slopes', { km: num(resort.km) })} · ${num(resort.base[2])}–${num(resort.top[2])} m`,
+    report?.avalanche ? t('avalanche', { n: report.avalanche }) : '',
+  ].filter(Boolean).map((fact) => `<li>${fact}</li>`).join('');
+
+  const { lat, lon } = state.origin;
+  const links = [
+    ['web', resort.web],
+    ['bergfex', resort.bergfex && `https://www.bergfex.com/${resort.bergfex}/wetter/prognose/`],
+    ['route', `https://www.google.com/maps/dir/?api=1&origin=${lat},${lon}&destination=${resort.base[0]},${resort.base[1]}`],
+    ['map', `https://openskimap.org/#13/${resort.top[0]}/${resort.top[1]}`],
+  ].filter(([, url]) => url).map(([key, url]) => `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">${t(`link.${key}`)}</a>`).join('');
+  const sources = (report?.sources ?? []).map((url) =>
+    `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(new URL(url).hostname.replace(/^www\./, ''))}</a>`).join(', ');
+
+  return `<div class="more">
+    <div>
+      ${fails ? `<ul class="fails">${fails}</ul>` : ''}
+      <p class="points">${t('points', { n: row.score })}</p>
+      ${caps}
+      <dl class="parts">${parts}</dl>
+    </div>
+    <div>
+      <ol class="hours" aria-label="${t('hourly')}">${hours}</ol>
+      <p class="hint">${t('col.temp')} (°C) · ${t('col.wind')} (km/h)</p>
+      <ul class="facts">${facts}</ul>
+      <p class="links">${links}</p>
+      ${sources ? `<p class="hint">${t('sources')}: ${sources}</p>` : ''}
+    </div>
+  </div>`;
+}
+
+function renderFooter() {
+  const link = (url, text) => `<a href="${url}" target="_blank" rel="noopener">${text}</a>`;
+  $('foot-data').innerHTML = t('footData', {
+    meteo: `${link('https://open-meteo.com/', 'Open-Meteo')} (${link('https://creativecommons.org/licenses/by/4.0/', 'CC BY 4.0')})`,
+    liftradar: `${link('https://liftradar.eu/', 'LiftRadar')} (CC BY 4.0)`,
+    osm: `${link('https://openskimap.org/', 'OpenSkiMap')}, © ${link('https://www.openstreetmap.org/copyright', 'OpenStreetMap')} (ODbL)`,
+    photon: `${link('https://photon.komoot.io/', 'Photon')}, © OpenStreetMap`,
+  });
+}
+
+// ---- Loading ----
+
+let loading = null;
+let radiusTimer = 0;
+
+/** Work out which resorts are in range and load what is needed to rate them. */
+async function refresh() {
+  // The day strip is built around the day the page was opened on.
+  if (alpineNow().date !== today) return location.reload();
+  clearTimeout(radiusTimer);
+  // Without the resort list there is nothing to rate: load it first, unless that is under way.
+  if (!state.resorts.length) return state.busy ? undefined : start();
+  loading?.abort();
+  const controller = loading = new AbortController();
+  const { lat, lon } = state.origin;
+  const inRange = state.resorts
+    .map((resort) => ({ ...resort, distance: Math.round(distanceKm(lat, lon, resort.base[0], resort.base[1])) }))
+    .filter((resort) => resort.distance <= state.radius);
+  state.totalInRange = inRange.length;
+  state.inRange = inRange.sort((a, b) => b.km - a.km).slice(0, MAX_RESORTS);
+  state.busy = true;
+  state.notice = null;
+  render();
+  try {
+    const [weather, reports] = await Promise.all([loadWeather(state.inRange, controller.signal), loadReports()]);
+    Object.assign(state, { weather, reports, loadedAt: Date.now() });
+  } catch (err) {
+    if (controller.signal.aborted) return;
+    const key = !(err instanceof HttpError) ? 'errOffline' : err.status === 429 ? 'errRate' : 'errGeneric';
+    state.notice = { key, params: { msg: err.message }, retry: true, load: true };
+  }
+  if (controller !== loading) return;
+  state.busy = false;
+  render();
+}
+
+function setOrigin({ name, lat, lon, located = false }) {
+  state.origin = { name: name ?? null, lat: Number(lat.toFixed(3)), lon: Number(lon.toFixed(3)), located };
+  state.cityToFind = null;
+  $('from').value = originName();
+  writeUrl();
+  refresh();
+}
+
+// ---- Place search ----
+
+const places = { items: [], query: '', active: -1, timer: 0, request: null };
+
+function notify(notice) {
+  // The way to try again must not get lost after a failed load, or while not everything is on screen.
+  const load = state.notice?.load;
+  state.notice = { ...notice, load, retry: notice.retry || load || (!state.busy && unanswered()) };
+  render();
+}
+
+function showPlaces() {
+  const visible = places.items.length > 0;
+  $('places').hidden = !visible;
+  $('places').innerHTML = places.items.map((place, i) =>
+    `<li role="option" id="place-${i}" data-index="${i}" aria-selected="${i === places.active}">${escapeHtml(place.name)} <small>${escapeHtml(place.region)}</small></li>`).join('');
+  $('from').setAttribute('aria-expanded', visible);
+  $('from').setAttribute('aria-activedescendant', places.active >= 0 ? `place-${places.active}` : '');
+}
+
+function closePlaces() {
+  clearTimeout(places.timer);
+  places.request?.abort();
+  Object.assign(places, { items: [], query: '', active: -1 });
+  showPlaces();
+}
+
+/** Fill the suggestion list for a query. Resolves to 'ok', 'failed', or 'superseded' when a newer search or closing the list cut it short. */
+async function findPlaces(query) {
+  places.request?.abort();
+  const request = places.request = new AbortController();
+  try {
+    const items = await searchPlaces(query, lang, request.signal);
+    Object.assign(places, { items, query, active: -1 });
+    showPlaces();
+    return 'ok';
+  } catch {
+    if (request.signal.aborted) return 'superseded';
+    Object.assign(places, { items: [], query: '', active: -1 });
+    showPlaces();
+    return 'failed';
+  }
+}
+
+function bindPlaceSearch() {
+  const input = $('from');
+  input.addEventListener('focus', () => input.select());
+  input.addEventListener('input', () => {
+    clearTimeout(places.timer);
+    const query = input.value.trim();
+    if (query.length < 2) return closePlaces();
+    places.timer = setTimeout(() => findPlaces(query), 250);
+  });
+  input.addEventListener('keydown', async (event) => {
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    if (step && places.items.length) {
+      event.preventDefault();
+      // From the input itself, down goes to the first suggestion and up to the last.
+      places.active = (Math.max(places.active, step < 0 ? 0 : -1) + step + places.items.length) % places.items.length;
+      showPlaces();
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      const query = input.value.trim();
+      if (!query || (places.active < 0 && query === originName())) return closePlaces();
+      // Enter may beat the debounced search, or the answer to it: the list then belongs to an earlier query.
+      clearTimeout(places.timer);
+      if (!places.items.length || places.query !== query) {
+        const outcome = await findPlaces(query);
+        if (outcome === 'superseded') return;
+        if (outcome === 'failed') return notify({ key: 'errSearch' });
+      }
+      const place = places.items[Math.max(places.active, 0)];
+      closePlaces();
+      if (place) setOrigin(place); else notify({ key: 'errCity', params: { q: query } });
+    } else if (event.key === 'Escape') {
+      closePlaces();
+      input.value = originName();
+    }
+  });
+  input.addEventListener('blur', () => { closePlaces(); input.value = originName(); });
+  // mousedown, not click: the blur above would close the list first.
+  $('places').addEventListener('mousedown', (event) => {
+    event.preventDefault();
+    const place = places.items[event.target.closest('[data-index]')?.dataset.index];
+    if (!place) return;
+    closePlaces();
+    setOrigin(place);
+    input.blur();
+  });
+  $('locate').addEventListener('click', () => {
+    // The answer can take a while (permission prompt, GPS fix); a place chosen in the meantime wins.
+    const origin = state.origin;
+    const failed = () => state.origin === origin && notify({ key: 'errLocation' });
+    if (!navigator.geolocation) return failed();
+    navigator.geolocation.getCurrentPosition(async ({ coords }) => {
+      // Two decimals (about a kilometre) are plenty, and all that should end up in the URL or go to the geocoder.
+      const [lat, lon] = [coords.latitude, coords.longitude].map((value) => Number(value.toFixed(2)));
+      const name = await nameOfPlace(lat, lon, lang);
+      if (state.origin === origin) setOrigin({ name, lat, lon, located: true });
+    }, failed, { timeout: 10000, maximumAge: 600000 });
+  });
+}
+
+// ---- Events ----
+
+function bindEvents() {
+  $('controls').addEventListener('submit', (event) => event.preventDefault());
+  $('lang').addEventListener('change', (event) => {
+    setLang(event.target.value);
+    translateDom();
+    renderFooter();
+    fillForm();
+    writeUrl();
+    render();
+  });
+  $('days').addEventListener('click', (event) => {
+    const day = event.target.closest('[data-date]');
+    if (!day) return;
+    state.date = day.dataset.date;
+    writeUrl();
+    render();
+  });
+  $('radius').addEventListener('input', (event) => { $('radius-out').textContent = `${num(Number(event.target.value))} km`; });
+  $('radius').addEventListener('change', (event) => {
+    state.radius = Number(event.target.value);
+    writeUrl();
+    // Arrow keys fire one change per step: load once the value has settled.
+    clearTimeout(radiusTimer);
+    radiusTimer = setTimeout(refresh, 400);
+  });
+  document.querySelector('.criteria').addEventListener('input', () => {
+    for (const [param, key] of Object.entries(CRITERIA_FIELDS)) {
+      const value = $(param).valueAsNumber;
+      if (Number.isFinite(value)) state.criteria[key] = value;
+    }
+    state.criteria.requireFresh = $('require-fresh-snow').checked;
+    $('min-fresh-snow').disabled = !state.criteria.requireFresh;
+    writeUrl();
+    render();
+  });
+  // A field left empty or invalid goes back to showing the value that is in effect.
+  document.querySelector('.criteria').addEventListener('change', fillForm);
+  $('reset').addEventListener('click', () => {
+    state.criteria = { ...DEFAULT_CRITERIA };
+    fillForm();
+    writeUrl();
+    render();
+  });
+  const sortBy = (key) => {
+    state.sort = { key, dir: state.sort.key === key ? -state.sort.dir : SORTS[key][0] };
+    render();
+  };
+  $('sort').addEventListener('change', (event) => sortBy(event.target.value));
+  $('cols').addEventListener('click', (event) => event.target.dataset.sort && sortBy(event.target.dataset.sort));
+  $('notice').addEventListener('click', (event) => {
+    if (event.target.dataset.action !== 'retry') return;
+    // The button is about to disappear: keyboard focus moves to the question it tries to answer.
+    $('question').focus({ preventScroll: true });
+    retryReports();
+    start();
+  });
+  // "toggle" does not bubble, hence the capture. Details are rendered on first opening.
+  $('resorts').addEventListener('toggle', ({ target }) => {
+    const { id } = target.dataset;
+    if (!target.open) return state.open.delete(id);
+    state.open.add(id);
+    if (!target.querySelector('.more')) target.insertAdjacentHTML('beforeend', detailsHtml(state.rows.find((row) => row.resort.id === id)));
+  }, true);
+  addEventListener('popstate', start);
+  // A tab that comes back after midnight or after the forecast has gone stale starts over.
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    if (alpineNow().date !== today) location.reload();
+    else if (state.loadedAt && Date.now() - state.loadedAt > WEATHER_MAX_AGE) refresh();
+  });
+}
+
+// ---- Start ----
+
+/** On a phone the day strip scrolls sideways: bring the selected day into view. */
+function showSelectedDay() {
+  const strip = $('days');
+  const day = strip.querySelector('[aria-pressed="true"]');
+  if (day) strip.scrollLeft += day.getBoundingClientRect().left - strip.getBoundingClientRect().left - (strip.clientWidth - day.offsetWidth) / 2;
+}
+
+async function start() {
+  initLang(new URLSearchParams(location.search).get('lang'));
+  const cityToFind = readUrl();
+  // A place the visitor picks while the steps below are still waiting replaces this object, and wins.
+  const origin = state.origin;
+  Object.assign(state, { busy: true, notice: null });
+  translateDom();
+  renderFooter();
+  fillForm();
+  render();
+  showSelectedDay();
+  try {
+    if (!state.resorts.length) state.resorts = await loadResorts();
+  } catch {
+    state.busy = false;
+    return notify({ key: 'errOffline', retry: true });
+  }
+  if (!cityToFind || state.origin !== origin) return refresh();
+  // undefined: no such place; null: the search itself failed.
+  const place = await searchPlaces(cityToFind, lang).then(([first]) => first, () => null);
+  if (state.origin !== origin) return;
+  if (place) return setOrigin(place);
+  await refresh();
+  if (state.origin !== origin) return;
+  state.notice ??= place === null ? { key: 'errSearch', retry: true } : { key: 'errCity', params: { q: cityToFind } };
+  if (place !== null) state.cityToFind = null;
+  render();
+}
+
+loadReports();
+bindEvents();
+bindPlaceSearch();
+start();

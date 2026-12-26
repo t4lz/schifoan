@@ -2,131 +2,102 @@
 <html lang="de">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Ist morgen ein guter Tag zum Skifahren?</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ist morgen ein guter Tag zum Skifahren? · schifoan</title>
+  <meta name="description" content="Schifoan sagt dir, ob morgen ein guter Skitag ist: Wetter, Schneehöhen und Liftstatus für über 500 Skigebiete in den Alpen, sortiert nach deinen Kriterien.">
+  <meta name="theme-color" content="#1668d6">
+  <meta property="og:title" content="Ist morgen ein guter Tag zum Skifahren?">
+  <meta property="og:description" content="Wetter, Schneehöhen und Liftstatus für über 500 Skigebiete in den Alpen.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://schifoan24.de/">
+  <link rel="canonical" href="https://schifoan24.de/">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="css/main.css">
+  <script type="module" src="js/main.js"></script>
+  <noscript><style>#verdict, .lang, .days, .controls, .list { display: none; }</style></noscript>
 </head>
-<body>
-  <div class="container">
-    <header class="header">
-      <div class="header__top">
-        <h1 id="page-title" class="header__title">Ist morgen ein guter Tag zum Skifahren?</h1>
-        <div class="lang-picker" aria-label="Language">
-          <label for="lang-select" class="lang-picker__label" data-i18n="languageLabel">Sprache</label>
-          <select id="lang-select" class="lang-picker__select" title="Language">
-            <option value="de" selected>Deutsch</option>
-            <option value="en">English</option>
-            <option value="fr">Français</option>
-            <option value="it">Italiano</option>
-          </select>
-        </div>
+<body data-verdict="">
+  <header class="top">
+    <a class="brand" href="./">schifoan</a>
+    <label class="lang">
+      <span class="sr-only" data-i18n="language">Sprache</span>
+      <select id="lang">
+        <option value="de">Deutsch</option>
+        <option value="en">English</option>
+        <option value="fr">Français</option>
+        <option value="it">Italiano</option>
+      </select>
+    </label>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div aria-live="polite" aria-atomic="true">
+        <h1 id="question" tabindex="-1">Ist morgen ein guter Tag zum Skifahren?</h1>
+        <p class="hero__verdict" id="verdict">…</p>
+        <p class="hero__reason" id="reason"></p>
+        <noscript><p class="hero__reason">Diese Seite braucht JavaScript, um Wetter, Schneehöhen und Liftstatus zu laden.</p></noscript>
       </div>
-      <p class="tagline" data-i18n="tagline">Datum, Ort und Kriterien wählen – die Antwort kommt von Wetter und Entfernung.</p>
-    </header>
-
-    <div id="loading" class="loading" hidden aria-live="polite" data-i18n="loading">
-      Wetter und Skigebiete werden geladen …
-    </div>
-
-    <div id="error" class="error" hidden role="alert"></div>
-
-    <section id="result" class="result" hidden aria-live="polite">
-      <p id="result-text" class="result__text"></p>
-      <p id="result-reason" class="result__reason"></p>
+      <svg class="hero__peaks" viewBox="0 0 1200 120" preserveAspectRatio="none" aria-hidden="true">
+        <path class="peaks-far" d="M0 120V78l90-40 70 34 110-62 95 58 80-30 120 52 105-70 90 44 100-56 110 66 95-38 135 50v72z"/>
+        <path class="peaks-mid" d="M0 120V96l120-44 85 36 70-28 130 50 95-42 110 40 120-52 100 46 90-30 130 44 150-36v40z"/>
+        <path class="peaks-near" d="M0 120v-14l160-30 120 22 140-34 150 30 130-24 170 28 150-26 180 30v18z"/>
+      </svg>
     </section>
 
-    <section id="resort-list-section" class="resort-list-section" hidden>
-      <h2 class="resort-list__title" data-i18n="resortListTitle">Skigebiete in Reichweite</h2>
-      <div class="resort-list-wrapper">
-        <table class="resort-table" id="resort-table">
-          <thead>
-            <tr>
-              <th class="resort-table__th resort-table__th--sortable" data-sort="outcome" data-i18n="thOutcome" data-i18n-title="sortTitle">Ergebnis</th>
-              <th class="resort-table__th resort-table__th--sortable" data-sort="name" data-i18n="thResort">Skigebiet</th>
-              <th class="resort-table__th resort-table__th--sortable" data-sort="distanceKm" data-i18n="thDistance">Distanz (km)</th>
-              <th class="resort-table__th resort-table__th--sortable" data-sort="tempMin" data-i18n="thTempMin">Temp min (°C)</th>
-              <th class="resort-table__th resort-table__th--sortable" data-sort="tempMax" data-i18n="thTempMax">Temp max (°C)</th>
-              <th class="resort-table__th resort-table__th--sortable" data-sort="windMax" data-i18n="thWind">Wind (km/h)</th>
-              <th class="resort-table__th resort-table__th--sortable" data-sort="snowTopCm" data-i18n="thSnowTop">Schnee oben (cm)</th>
-              <th class="resort-table__th resort-table__th--sortable" data-sort="snowBottomCm" data-i18n="thSnowBottom">Schnee unten (cm)</th>
-              <th class="resort-table__th resort-table__th--sortable" data-sort="freshSnowCm" data-i18n="thFreshSnow">Neuschnee (cm)</th>
-            </tr>
-          </thead>
-          <tbody id="resort-table-body"></tbody>
-        </table>
+
+    <div id="notice" class="notice" role="alert" hidden></div>
+    <nav class="days" id="days" data-i18n="aria-label:days"></nav>
+
+    <form class="controls" id="controls">
+      <div class="field">
+        <label for="from" data-i18n="from">Start</label>
+        <div class="combo">
+          <input id="from" type="text" role="combobox" aria-expanded="false" aria-controls="places" aria-autocomplete="list"
+                 autocomplete="off" spellcheck="false" data-i18n="placeholder:fromPlaceholder">
+          <button type="button" id="locate" class="icon-button" data-i18n="title:locate,aria-label:locate">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.5"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>
+          </button>
+          <ul id="places" class="places" role="listbox" data-i18n="aria-label:from" hidden></ul>
+        </div>
       </div>
-    </section>
-
-    <form id="ski-form" class="form" data-i18n="formAriaLabel" data-i18n-attr="aria-label">
-      <fieldset class="fieldset">
-        <legend data-i18n="legendDatePlace">Datum &amp; Ort</legend>
-        <div class="form-row">
-          <label for="date" data-i18n="labelDate">Datum</label>
-          <input type="date" id="date" name="date" required>
-        </div>
-        <div class="form-row">
-          <label for="city" data-i18n="labelCity">Stadt (Ausgangspunkt)</label>
-          <input type="text" id="city" name="city" required data-i18n-placeholder="placeholderCity" autocomplete="address-level2">
-        </div>
-        <div class="form-row">
-          <label for="max-distance" data-i18n="labelMaxDistance">Max. Entfernung zum Berg (km)</label>
-          <input type="number" id="max-distance" name="max-distance" min="1" max="500" step="1">
-        </div>
-      </fieldset>
-
-      <fieldset class="fieldset">
-        <legend data-i18n="legendWeatherSnow">Wetter &amp; Schnee</legend>
-        <div class="form-row form-row--half">
-          <label for="min-temp" data-i18n="labelMinTemp">Min. Temp. am Berg (°C)</label>
-          <input type="number" id="min-temp" name="min-temp" step="0.1">
-        </div>
-        <div class="form-row form-row--half">
-          <label for="max-temp" data-i18n="labelMaxTemp">Max. Temp. am Berg (°C)</label>
-          <input type="number" id="max-temp" name="max-temp" step="0.1">
-        </div>
-        <div class="form-row">
-          <label for="max-wind" data-i18n="labelMaxWind">Max. Wind (km/h)</label>
-          <input type="number" id="max-wind" name="max-wind" min="0" step="1">
-        </div>
-        <div class="form-row form-row--half">
-          <label for="min-snow-top" data-i18n="labelMinSnowTop">Min. Schnee oben (cm)</label>
-          <input type="number" id="min-snow-top" name="min-snow-top" min="0" step="1">
-        </div>
-        <div class="form-row form-row--half">
-          <label for="min-snow-bottom" data-i18n="labelMinSnowBottom">Min. Schnee unten (cm)</label>
-          <input type="number" id="min-snow-bottom" name="min-snow-bottom" min="0" step="1">
-        </div>
-        <div class="form-row form-row--checkbox">
-          <input type="checkbox" id="require-fresh-snow" name="require-fresh-snow" value="1">
-          <label for="require-fresh-snow" data-i18n="labelRequireFreshSnow">Min. Neuschnee (nur wenn aktiviert)</label>
-        </div>
-        <div class="form-row form-row--half">
-          <label for="min-fresh-snow" data-i18n="labelMinFreshSnow">Min. Neuschnee (cm)</label>
-          <input type="number" id="min-fresh-snow" name="min-fresh-snow" min="0" step="0.5" disabled>
-        </div>
-      </fieldset>
-
-      <div class="form-actions">
-        <button type="submit" class="button" data-i18n="buttonCheck">Prüfen</button>
+      <div class="field">
+        <label for="radius"><span data-i18n="radius">Umkreis</span> <output id="radius-out" for="radius"></output></label>
+        <input id="radius" type="range" min="20" max="400" step="10">
       </div>
+      <details class="criteria">
+        <summary data-i18n="criteria">Meine Kriterien</summary>
+        <div class="criteria__grid">
+          <label><span data-i18n="minTemp"></span><input id="min-temp" type="number" step="1" inputmode="decimal"></label>
+          <label><span data-i18n="maxTemp"></span><input id="max-temp" type="number" step="1" inputmode="decimal"></label>
+          <label><span data-i18n="maxWind"></span><input id="max-wind" type="number" min="0" step="5" inputmode="numeric"></label>
+          <label><span data-i18n="minSnowTop"></span><input id="min-snow-top" type="number" min="0" step="5" inputmode="numeric"></label>
+          <label><span data-i18n="minSnowBottom"></span><input id="min-snow-bottom" type="number" min="0" step="5" inputmode="numeric"></label>
+          <div class="fresh">
+            <label><input id="require-fresh-snow" type="checkbox"> <span data-i18n="minFresh"></span></label>
+            <input id="min-fresh-snow" type="number" min="0" step="1" inputmode="numeric" data-i18n="aria-label:minFresh">
+          </div>
+        </div>
+        <p class="hint" data-i18n="criteriaHint"></p>
+        <button type="button" id="reset" class="text-button" data-i18n="reset">Zurücksetzen</button>
+      </details>
     </form>
 
-    <footer class="footer">
-      <p data-i18n="footer">
-        Statische Seite, Daten von Open-Meteo und OpenStreetMap (Nominatim).
-        Lifte/Saison: typische Saison (ca. 1.12.–15.4.). Keine Gewähr.
-      </p>
-      <p class="footer__link">
-        <a href="https://github.com/t4lz/schifoan/" target="_blank" rel="noopener noreferrer" data-i18n="footerGitHub">Quellcode auf GitHub</a>
-      </p>
-    </footer>
-  </div>
+    <section class="list" aria-labelledby="list-title">
+      <div class="list__head">
+        <h2 id="list-title" data-i18n="resorts">Skigebiete</h2>
+        <label class="sort"><span data-i18n="sortBy">Sortieren nach</span> <select id="sort"></select></label>
+      </div>
+      <p id="capped" class="hint" hidden></p>
+      <div id="cols" class="cols"></div>
+      <ol id="resorts" class="resorts"></ol>
+    </section>
+  </main>
 
-  <script src="js/config.js"></script>
-  <script src="js/data/resorts.js"></script>
-  <script src="js/i18n.js"></script>
-  <script src="js/api.js"></script>
-  <script src="js/decision.js"></script>
-  <script src="js/main.js"></script>
+  <footer class="foot">
+    <p id="foot-data"></p>
+    <p data-i18n="footNote"></p>
+    <p><a href="https://github.com/t4lz/schifoan/" data-i18n="footCode">Quellcode auf GitHub</a></p>
+  </footer>
 </body>
 </html>

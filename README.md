@@ -2,149 +2,135 @@ https://schifoan24.de/
 
 # Ist morgen ein guter Tag zum Skifahren?
 
-A **static** website that answers whether a given day is good for skiing, based on:
+A static website that answers that question for the Alps: **Ja!**, **Joa**, **geht**, **nicht so wirklich** or **Nein.**
 
-- **Date** (default: tomorrow)
-- **City** (default: Munich) and **max distance** to a resort (km)
-- **Temperature** range at mid-mountain (min/max °C during ski hours 08:00–16:00)
-- **Max wind** (km/h)
-- **Min snow** at top and bottom (cm)
-- **Optional** minimum fresh snow (only when “Min. Neuschnee” is enabled)
+Pick a starting point and a radius. The ski resorts in range (the largest 120, if there are more) are rated for today
+and the next seven days, from the hourly forecast at their valley and summit stations, the snow depths their operators
+report, and their live lift status. The page shows the best verdict of the day, and the resorts behind it in a
+sortable list.
 
-It also requires that **lifts/slopes are open**: the app uses a typical Alpine season (1 Dec – 15 Apr). Outside that window, the answer is always **Nein.**
+Everything runs in the browser. There is no backend, no build step, no API key and no tracking.
 
-All logic runs in the browser. Links go to [Bergfex](https://www.bergfex.com) for ski weather; forecast data from Open-Meteo (or optionally Snow-Forecast API):
+## How a resort is rated
 
-- **Links** – Resort names and weather values link to **www.bergfex.com** (ski weather forecast). Each resort has a `bergfexSlug` in `js/data/resorts.js` for direct URLs (e.g. `https://www.bergfex.com/[slug]/wetter/prognose/`).
-- **Forecast data** – Optional: set `SNOW_FORECAST_CLIENT_ID` in `js/config.js` and add `snowForecastRecordId` per resort (see [docs.snow-forecast.com](https://docs.snow-forecast.com)) to fetch temperatures, wind, and snow from the Snow-Forecast API. Without these, the app uses **Open-Meteo** for forecast data.
-- **OpenStreetMap Nominatim** – geocoding city → coordinates (User-Agent required)
+**Criteria** decide whether a resort is in or out. They are yours to change under "Meine Kriterien", and a resort
+that misses any of them gets **Nein.** together with the reason.
 
-No backend. No API keys required for the default setup (Open-Meteo + Nominatim).
+| Criterion | Default | Measured as |
+|---|---|---|
+| Min. temperature | −15 °C | coldest hour between 08:00 and 16:00, mean of valley and summit |
+| Max. temperature | 8 °C | warmest hour between 08:00 and 16:00, mean of valley and summit |
+| Max. gusts | 60 km/h | strongest gust at the summit between 08:00 and 16:00 |
+| Min. snow on the mountain | 30 cm | snow depth at the summit station |
+| Min. snow in the valley | 0 cm | snow depth at the valley station |
+| Min. fresh snow (optional) | 5 cm | snowfall in the 24 hours before the lifts open |
+| Lifts | | for today: not reported closed today or yesterday; outside the typical season (1 Dec to 15 Apr, glaciers 1 Oct to 15 May) only resorts reported open count |
 
----
+The **score** (0 to 100) says how good the day is at a resort that passes. It does not depend on the criteria:
 
-## Possible answers
+| Part | Points | Full marks for |
+|---|---|---|
+| Snow cover | 30 | 120 cm on the mountain, 50 cm in the valley |
+| Sunshine | 25 | sun all day |
+| Fresh snow | 15 | 15 cm |
+| Wind | 15 | gusts up to 20 km/h (none left at 70 km/h) |
+| Temperature | 15 | between −12 °C and 0 °C |
+| Rain | up to −20 | 8 points per mm during lift hours; rain at the summit counts three times as much as rain in the valley |
+| Last reported closed | −20 | for future days, and for today when the report is older than yesterday |
 
-Displayed prominently after “Prüfen”:
+70 points and more is **Ja!**, 55 **Joa**, 40 **geht**, anything below **nicht so wirklich**.
 
-| Answer               | Meaning        |
-|----------------------|----------------|
-| **Ja!**              | Great conditions |
-| **Joa**              | Good conditions  |
-| **geht**             | Acceptable       |
-| **nicht so wirklich**| Marginal         |
-| **Nein.**            | No (criteria not met or lifts closed) |
+Two things limit the rating whatever the points say, and the resort's details name them:
 
----
+- summit gusts above 50 km/h: **Joa** at best;
+- for today, on a lift report from today or yesterday: **Joa** at best when less than half of the lifts run,
+  **geht** at best when less than a quarter do.
 
-## How to run locally
+**Snow depth** starts from what the resort reports and, where there is no report, from the weather model (shown
+with a `~`). A report of 0 cm from a resort with running lifts counts as no report. Snowfall since the report and in
+the forecast is added, melt is subtracted. Weather models know nothing about snowmaking, so where lifts are reported
+running but no depth is reported, at least a typical piste base is assumed (40 cm on the mountain, 20 cm in the
+valley). Lift reports older than three days are ignored.
 
-The site is static HTML/CSS/JS. You need a local server so that:
+In the list, each figure is coloured by how it reads on its own:
 
-1. `index.html` is served (and paths like `js/config.js`, `css/main.css` resolve).
-2. The browser can call Open-Meteo and Nominatim (CORS is allowed).
+| Figure | Green: especially good | Orange: not ideal |
+|---|---|---|
+| Sunshine | sun for at least 85 % of the lift hours | sun for less than 10 % of the lift hours, 1 mm of rain or more, or fog |
+| Temperature | −10 °C to −2 °C all day | above 3 °C or below −12 °C |
+| Gusts | up to 20 km/h | above 40 km/h |
+| Snow depth | at least 100 cm on the mountain and 40 cm in the valley | below 50 cm on the mountain or 20 cm in the valley |
+| Fresh snow | 10 cm or more | – |
+| Lifts open | – | less than half of the lifts open in the latest report, whichever day is shown |
 
-**Option A – Node (npx)**
+Red marks a figure that breaks one of your criteria. Everything else stays plain.
 
-```bash
-npx serve .
-```
+## Data
 
-Then open the URL shown (e.g. `http://localhost:3000`).
+| Source | Used for | Licence |
+|---|---|---|
+| [Open-Meteo](https://open-meteo.com/) | hourly forecast | CC BY 4.0, free for non-commercial use |
+| [LiftRadar](https://liftradar.eu/) | lift status, reported snow depths, avalanche danger level, resort names | CC BY 4.0 |
+| [OpenSkiMap](https://openskimap.org/) | the resort list in `data/resorts.json` | ODbL, © OpenStreetMap contributors |
+| [Photon](https://photon.komoot.io/) | place search | data © OpenStreetMap contributors |
 
-**Option B – Python 3**
+`data/resorts.json` is derived from OpenSkiMap data, with some names from LiftRadar (CC BY 4.0), and is therefore
+under the [ODbL](https://opendatacommons.org/licenses/odbl/) as well.
+
+If LiftRadar cannot be reached the site still works: snow depths are then modelled, and lifts are assumed to run
+during the typical season.
+
+## Run it
+
+Any static file server will do, for example:
 
 ```bash
 python3 -m http.server 8080
 ```
 
-Then open `http://localhost:8080`.
+Then open `http://localhost:8080`. Opening `index.html` from disk does not work, because browsers do not load
+JavaScript modules from `file://`.
 
-**Option C – Open `index.html` in the browser**
+Hosting is the same: serve the folder as it is (GitHub Pages, Netlify, any web server).
 
-Opening the file directly (`file:///...`) can work for Open-Meteo, but some browsers restrict mixed content or CORS for `file://`. Using a local server (A or B) is recommended.
+## Link parameters
 
----
+The address always describes what is on screen, so it can be shared. Only values that differ from the defaults appear.
 
-## How to test
-
-1. **Manual**
-   - Run with a local server (see above).
-   - Leave defaults (tomorrow, Munich) and click **Prüfen**. You should see a result (Ja / Joa / geht / nicht so wirklich / Nein) and short details.
-   - Change date, city, max distance, or min snow and run again.
-   - Enable “Min. Neuschnee” and set a value; run again.
-
-2. **Automated**
-   - There are no unit tests in the repo. You can add a test runner (e.g. Jest or Node scripts) that load `js/decision.js` and `js/api.js` and assert on `decide()` for fixed inputs, and/or mock `fetch` for API tests.
-
----
-
-## How to host
-
-Because everything is static and APIs are called from the client:
-
-- Upload the project (e.g. `index.html`, `css/`, `js/`) to any static host:
-  - **GitHub Pages**: push to a repo, enable Pages, point to branch/folder.
-  - **Netlify / Vercel**: connect repo or drag-and-drop the folder; no build step.
-  - **Any web server**: copy files and serve the directory as static files.
-
-No build step or environment variables are required. The only requirement is that the site is served over **HTTPS** (or `http://localhost`) so that browsers allow the API requests.
-
----
-
-## Default values
-
-| Variable           | Default | Description                          |
-|-------------------|--------|--------------------------------------|
-| Date              | Tomorrow | Day to check                       |
-| City              | Munich   | Starting point for distance filter |
-| Max distance      | 150 km  | Resorts farther are ignored        |
-| Min temp (mid-mountain)| −15 °C | Colder is still OK (min during 08:00–16:00) |
-| Max temp (mid-mountain)| 5 °C   | Warmer = slushy (max during 08:00–16:00)    |
-| Max wind          | 50 km/h | Stronger can close lifts           |
-| Min snow (top)    | 30 cm   | Minimum at summit                  |
-| Min snow (bottom) | 10 cm   | Minimum at base                    |
-| Min fresh snow    | 5 cm    | Only if “Min. Neuschnee” is enabled |
-
----
-
-## Lifts / season
-
-The app does **not** call a lift-status API. It assumes:
-
-- Resorts are **open** if the selected date falls in the **typical season** (1 Dec – 15 Apr).
-- Outside that range, the answer is **Nein.** (lifts assumed closed).
-
-Resort list and season are in `js/data/resorts.js` and can be adjusted there.
-
-**Resort list (Alps):** `js/data/resorts.js` includes a broad set of Alpine ski resorts in Germany (Bavaria/Allgäu), Austria (Tirol, Salzburg, Vorarlberg, Kärnten, Steiermark), Switzerland, France, Italy, and Slovenia. Each resort has a `bergfexSlug` so links open the Bergfex weather forecast for that resort. If a Bergfex URL changes or a resort is missing, edit the slug or add a new entry; resorts without `bergfexSlug` fall back to a Google search for `site:bergfex.com [resort name]`.
-
----
+| Parameter | Meaning |
+|---|---|
+| `date` | day to show, `YYYY-MM-DD` (default: tomorrow) |
+| `city`, `at` | name and `lat,lon` of the starting point (default: Munich); `city` alone is looked up |
+| `max-distance` | radius in km, as the crow flies (default: 100) |
+| `min-temp`, `max-temp`, `max-wind`, `min-snow-top`, `min-snow-bottom` | criteria |
+| `require-fresh-snow=1`, `min-fresh-snow` | fresh-snow criterion |
+| `lang` | `de`, `en`, `fr` or `it` (default: the language chosen last, else the browser's, else German) |
 
 ## Project structure
 
 ```
-.
-├── index.html          # Single page, form + result area
-├── css/
-│   └── main.css        # Layout and outcome styles
-├── js/
-│   ├── config.js       # Defaults and API URLs
-│   ├── data/
-│   │   └── resorts.js  # Resorts: coords, elevations, bergfexSlug (links), optional snowForecastRecordId (API)
-│   ├── api.js          # Geocoding (Nominatim), weather (Snow-Forecast API or Open-Meteo), findResortsInRange
-│   ├── decision.js     # Criteria + weather → one of five outcomes
-│   └── main.js         # Form, defaults, title update, result display
-└── README.md
+index.html              the page
+css/main.css            all styles, light and dark
+js/main.js              state, address parameters, events, rendering
+js/data.js              network and cache: forecast, lift reports, place search
+js/score.js             forecast -> day summary -> verdict and score (no I/O)
+js/i18n.js              the four languages and locale formatting
+data/resorts.json       586 resorts: valley and summit station, piste km, lifts, links
+tools/build-resorts.mjs regenerates data/resorts.json
 ```
 
----
+## Updating the resort list
 
-## License and APIs
+```bash
+node tools/build-resorts.mjs --refresh
+```
 
-- **Bergfex**: Resort and weather links go to [www.bergfex.com](https://www.bergfex.com) (ski weather forecast). Each resort has a `bergfexSlug` in `js/data/resorts.js`.
-- **Snow-Forecast.com**: Optional: to use their API for forecast data (temperatures, wind, snow), see [docs.snow-forecast.com](https://docs.snow-forecast.com); set `SNOW_FORECAST_CLIENT_ID` in `js/config.js` and add `snowForecastRecordId` per resort in `js/data/resorts.js`. Without these, the app uses Open-Meteo for data.
-- **Open-Meteo**: used for forecast data when Snow-Forecast API is not configured; non-commercial use, no API key; see [open-meteo.com](https://open-meteo.com).
-- **Nominatim (OSM)**: usage policy requires a valid **User-Agent**; the app sets one in `js/config.js` (`NOMINATIM_USER_AGENT`). Do not abuse the service.
+This downloads the current OpenSkiMap ski areas and lifts (about 150 MB, cached in `tools/.cache/`; OpenSkiMap asks
+for at most one download per day) and the LiftRadar index, and rewrites `data/resorts.json`. Add `--verbose` to see
+which areas were merged, dropped, renamed or left without a lift report.
 
-Change defaults and resort list in `js/config.js` and `js/data/resorts.js` as needed for your use case.
+An area is listed when it has 5 km of runs and three lifts, or 8 km of runs, or an entry in
+`tools/bergfex-slugs.json`. Lift reports are matched to areas by
+distance, name and size. What those rules get wrong is corrected by hand at the top of the script: entries that are
+not ski areas, valley points, display names, and reports that cover several areas. Bergfex links come from `tools/bergfex-slugs.json`, keyed by
+OpenStreetMap id.
